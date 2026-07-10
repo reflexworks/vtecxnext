@@ -4125,14 +4125,15 @@ export class VtecxNext {
   }
 
   /**
-   * @deprecated
-   * Merge an existing user with an line oauth user.
-   * @param wsseApikey WSSE-APIKEY
-   * @return user entry
+   * Merge an existing user with a line oauth user.
+   * Sends a confirmation code by email to the target account. Call
+   * mergeOAuthUserVerify with that code to actually complete the merge.
+   * @param wsse WSSE string computed against the target account's password
+   * @return message feed (e.g. "An email has been sent.")
    */
-  mergeOAuthUserLine = async (wsseApikey: string): Promise<Entry> => {
+  mergeOAuthUserLine = async (wsse: string): Promise<MessageResponse> => {
     //console.log(`[vtecxnext mergeOAuthUserLine] start.`)
-    return this.mergeOAuthUser('line', wsseApikey)
+    return this.mergeOAuthUser('line', wsse)
   }
 
   /**
@@ -4873,21 +4874,22 @@ export class VtecxNext {
   }
 
   /**
-   * @deprecated
    * Merge an existing user with an oauth user.
+   * Sends a confirmation code by email to the target account. Call
+   * mergeOAuthUserVerify with that code to actually complete the merge.
    * @param provider OAuth provider name
-   * @param wsseApikey WSSE-APIKEY
-   * @return user entry
+   * @param wsse WSSE string computed against the target account's password
+   * @return message feed (e.g. "An email has been sent.")
    */
-  private mergeOAuthUser = async (provider: string, wsseApikey: string): Promise<Entry> => {
+  private mergeOAuthUser = async (provider: string, wsse: string): Promise<MessageResponse> => {
     //console.log(`[vtecxnext mergeOAuthUser] start. provider=${provider}`)
     // 入力チェック
     checkNotNull(provider, 'Provider')
-    checkNotNull(wsseApikey, 'WSSE-APIKEY')
+    checkNotNull(wsse, 'WSSE')
     // vte.cxへリクエスト
     const method = 'PUT'
     const url = `${SERVLETPATH_DATA}/?_mergeoauthuser`
-    const feed = { feed: { subtitle: provider, rights: wsseApikey } }
+    const feed = { feed: { subtitle: provider, rights: wsse } }
     let response: Response
     try {
       response = await this.requestVtecx(method, url, JSON.stringify(feed))
@@ -4899,6 +4901,35 @@ export class VtecxNext {
     this.setCookie(response)
     // レスポンスのエラーチェック
     await checkVtecxResponse(response)
+    return await getJson(response)
+  }
+
+  /**
+   * Verify the confirmation code sent by mergeOAuthUserLine (or another
+   * provider's merge-user request) and complete the oauth-user merge.
+   * On success the session/cookie switches to the target (merged) account.
+   * @param verifyCode verify code
+   * @return the merged user's top entry
+   */
+  mergeOAuthUserVerify = async (verifyCode: string): Promise<Entry> => {
+    //console.log(`[vtecxnext mergeOAuthUserVerify] start. verifyCode=${verifyCode}`)
+    // 入力チェック
+    checkNotNull(verifyCode, 'verify code')
+    // vte.cxへリクエスト
+    const method = 'PUT'
+    const url = `${SERVLETPATH_DATA}/?_mergeoauthuser_verify=${verifyCode}`
+    let response: Response
+    try {
+      response = await this.requestVtecx(method, url)
+    } catch (e) {
+      throw newFetchError(e, true)
+    }
+    //console.log(`[vtecxnext mergeOAuthUserVerify] response=${response}`)
+    // vte.cxからのset-cookieを転記
+    this.setCookie(response)
+    // レスポンスのエラーチェック
+    await checkVtecxResponse(response)
+    // 戻り値
     return await getJson(response)
   }
 }
