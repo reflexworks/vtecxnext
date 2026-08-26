@@ -175,19 +175,29 @@ export interface IndexInfo {
   fields?: string[]
 }
 
+/** Values that can be passed to the VtecxNext constructor instead of environment variables */
+export interface VtecxNextOptions {
+  vtecxUrl?: string
+  vtecxServiceName?: string
+  vtecxApiKey?: string
+}
+
 /**
  * vtecxnext.
  * Executes various operations for the vte.cx service.
- * 
+ *
  * The following environment variables must be defined.
- * 
+ *
  *  - VTECX_URL: URL of the vte.cx service
  *  - VTECX_APIKEY: API key
- * 
+ *
  * When connecting to other vte.cx services, define the following environment variables.
- * 
+ *
  *  - SERVICEKEY_{service name}: Service key of the target service
- * 
+ *
+ * Alternatively, VTECX_URL, VTECX_SERVICENAME and VTECX_APIKEY can be passed
+ * directly via the constructor's VtecxNextOptions argument instead of environment variables.
+ *
  */
 export class VtecxNext {
   /** Request (for api) */
@@ -210,30 +220,68 @@ export class VtecxNext {
   private useCookieStore: boolean = false
   /** flag whether the next cookies should be created */
   private shouldBeCreatedCookieStore: boolean = false
+  /** vte.cx URL */
+  private vtecxUrl: string = VTECX_URL
+  /** vte.cx service name */
+  private vtecxServiceName: string = VTECX_SERVICENAME
+  /** vte.cx API key */
+  private vtecxApiKey: string | undefined = process.env.VTECX_APIKEY
 
   /**
    * constructor
    * @param req Request (for api)
    * @param accessToken Access token (for batch)
+   * @param options VTECX_URL / VTECX_SERVICENAME / VTECX_APIKEY overrides
    */
-  constructor(req?: NextRequest, accessToken?: string)
-  constructor(accessToken?: string)
-  constructor(reqOrAccessToken?: NextRequest | string, accessToken?: string) {
+  constructor(req?: NextRequest, accessToken?: string, options?: VtecxNextOptions)
+  constructor(accessToken?: string, options?: VtecxNextOptions)
+  constructor(
+    reqOrAccessToken?: NextRequest | string,
+    accessTokenOrOptions?: string | VtecxNextOptions,
+    options?: VtecxNextOptions
+  ) {
     if (typeof reqOrAccessToken === 'string') {
       this.req = undefined
       this.accessToken = reqOrAccessToken
       this.useAccessToken = true
+      this.applyOptions(typeof accessTokenOrOptions === 'object' ? accessTokenOrOptions : undefined)
       return
     }
     if (reqOrAccessToken) {
       this.req = reqOrAccessToken
+      this.applyOptions(options)
       return
     }
     this.req = undefined
-    this.accessToken = accessToken
-    this.useAccessToken = accessToken ? true : undefined
+    if (typeof accessTokenOrOptions === 'string') {
+      this.accessToken = accessTokenOrOptions
+      this.applyOptions(options)
+    } else {
+      this.accessToken = undefined
+      this.applyOptions(accessTokenOrOptions)
+    }
+    this.useAccessToken = this.accessToken ? true : undefined
     this.useCookieStore = true
     this.shouldBeCreatedCookieStore = true
+  }
+
+  /**
+   * Override VTECX_URL / VTECX_SERVICENAME / VTECX_APIKEY with constructor options, if given.
+   * @param options VtecxNextOptions
+   */
+  private applyOptions = (options?: VtecxNextOptions): void => {
+    if (!options) {
+      return
+    }
+    if (options.vtecxUrl) {
+      this.vtecxUrl = options.vtecxUrl
+    }
+    if (options.vtecxServiceName) {
+      this.vtecxServiceName = options.vtecxServiceName
+    }
+    if (options.vtecxApiKey) {
+      this.vtecxApiKey = options.vtecxApiKey
+    }
   }
 
   /**
@@ -3627,7 +3675,7 @@ export class VtecxNext {
     // キー入力値チェック
     checkUri(uri)
     // urlを構築
-    return `${VTECX_URL}${SERVLETPATH_DATA}${uri}`
+    return `${this.vtecxUrl}${SERVLETPATH_DATA}${uri}`
   }
 
   /**
@@ -4473,7 +4521,7 @@ export class VtecxNext {
         headers['X-SERVICEKEY'] = servicekey
       }
     }
-    return fetchVtecx(method, url, headers, body, mode)
+    return this.fetchVtecx(method, url, headers, body, mode)
   }
 
   /**
@@ -4855,7 +4903,7 @@ export class VtecxNext {
     const reqFeed = [{ title: userInfo.guid, subtitle: userInfo.nickname }]
     let response: Response
     try {
-      response = await fetchVtecx(method, url, {}, JSON.stringify(reqFeed))
+      response = await this.fetchVtecx(method, url, {}, JSON.stringify(reqFeed))
     } catch (e) {
       throw newFetchError(e, true)
     }
@@ -4931,6 +4979,54 @@ export class VtecxNext {
     await checkVtecxResponse(response)
     // 戻り値
     return await getJson(response)
+  }
+
+  /**
+   * vte.cxへリクエスト
+   * @param method メソッド
+   * @param url サーブレットパス以降のURL
+   * @param pHeaders リクエストヘッダ。連想配列で指定。
+   * @param body リクエストデータ
+   * @param mode RequestMode ("cors" | "navigate" | "no-cors" | "same-origin")
+   * @returns promise
+   */
+  private fetchVtecx = async (
+    method: string,
+    url: string,
+    pHeaders: any,
+    body?: any,
+    mode?: RequestMode
+  ): Promise<Response> => {
+    //console.log(`[vtecxnext fetchVtecx] url=${this.vtecxUrl}${url}`)
+    const headers: [string, string][] = []
+    if (pHeaders) {
+      for (const key in pHeaders) {
+        //console.log(`[vtecxnext fetchVtecx] request header = ${key}: ${pHeaders[key]}`)
+        headers.push([key, pHeaders[key]])
+      }
+    }
+    headers.push(['X-Requested-With', 'XMLHttpRequest'])
+    if (this.vtecxServiceName) {
+      headers.push(['X-SERVICENAME', this.vtecxServiceName])
+    }
+    const apiKey = this.vtecxApiKey
+    if (apiKey && !url.startsWith(SERVLETPATH_DATA)) {
+      const apiKeyVal = `APIKey ${apiKey}`
+      headers.push(['Authorization', apiKeyVal])
+    }
+
+    //console.log(`[vtecxnext fetchVtecx] headers = ${JSON.stringify(headers)}`)
+    const requestInit: RequestInit = {
+      body: body,
+      method: method,
+      headers: headers,
+      cache: 'no-cache'
+    }
+    if (mode) {
+      requestInit['mode'] = mode
+    }
+
+    return fetchProc(`${this.vtecxUrl}${url}`, requestInit)
   }
 }
 
@@ -5018,54 +5114,6 @@ export const isVtecxNextError = (value: unknown): value is VtecxNextError => {
 }
 
 //---------------------------------------------
-/**
- * vte.cxへリクエスト
- * @param method メソッド
- * @param url サーブレットパス以降のURL
- * @param pHeaders リクエストヘッダ。連想配列で指定。
- * @param body リクエストデータ
- * @param mode RequestMode ("cors" | "navigate" | "no-cors" | "same-origin")
- * @returns promise
- */
-const fetchVtecx = async (
-  method: string,
-  url: string,
-  pHeaders: any,
-  body?: any,
-  mode?: RequestMode
-): Promise<Response> => {
-  //console.log(`[vtecxnext fetchVtecx] url=${process.env.VTECX_URL}${url}`)
-  const headers: [string, string][] = []
-  if (pHeaders) {
-    for (const key in pHeaders) {
-      //console.log(`[vtecxnext fetchVtecx] request header = ${key}: ${pHeaders[key]}`)
-      headers.push([key, pHeaders[key]])
-    }
-  }
-  headers.push(['X-Requested-With', 'XMLHttpRequest'])
-  if (VTECX_SERVICENAME) {
-    headers.push(['X-SERVICENAME', VTECX_SERVICENAME])
-  }
-  const apiKey = process.env.VTECX_APIKEY
-  if (apiKey && !url.startsWith(SERVLETPATH_DATA)) {
-    const apiKeyVal = `APIKey ${apiKey}`
-    headers.push(['Authorization', apiKeyVal])
-  }
-
-  //console.log(`[vtecxnext fetchVtecx] headers = ${JSON.stringify(headers)}`)
-  const requestInit: RequestInit = {
-    body: body,
-    method: method,
-    headers: headers,
-    cache: 'no-cache'
-  }
-  if (mode) {
-    requestInit['mode'] = mode
-  }
-
-  return fetchProc(`${VTECX_URL}${url}`, requestInit)
-}
-
 const newFetchError = (e: any, isVtecx: boolean): FetchError => {
   let errMsg: string
   if (e instanceof Error) {

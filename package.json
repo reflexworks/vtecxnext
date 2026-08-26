@@ -1,6 +1,6 @@
 {
   "name": "@vtecx/vtecxnext",
-  "version": "3.2.0",
+  "version": "3.3.0",
   "description": "vte.cx Next.js api",
   "main": "dist/index.js",
   "files": [
@@ -28,9 +28,9 @@
     "next": "^16.0.0"
   },
   "devDependencies": {
-    "@types/node": "^25.9.1",
+    "@types/node": "^26.3.0",
     "@types/sqlstring": "^2.3.2",
     "ts-node": "^10.9.2",
-    "typescript": "^6.0.3"
+    "typescript": "^7.0.2 "
   }
 }
