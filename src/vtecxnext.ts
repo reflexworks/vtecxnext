@@ -109,6 +109,15 @@ export type StatusMessage = {
   message: string
 }
 
+export type RecaptchaVerifyResult = {
+  // 検証結果
+  valid: boolean
+  // reCAPTCHAアクション
+  action?: string
+  // 検証失敗時の理由
+  reason?: string
+}
+
 export type AdduserInfo = {
   // user name
   username?: string
@@ -603,6 +612,38 @@ export class VtecxNext {
     // 戻り値
     const data = await getJson(response)
     return data.feed.title
+  }
+
+  /**
+   * verify reCAPTCHA.
+   * @param token reCAPTCHA token
+   * @param action reCAPTCHA action
+   * @return verification result
+   */
+  verifyRecaptcha = async (token: string, action: string): Promise<RecaptchaVerifyResult> => {
+    //console.log('[vtecxnext verifyRecaptcha] start.')
+    // 入力チェック
+    checkNotNull(token, 'token')
+    checkNotNull(action, 'action')
+    // vte.cxへリクエスト
+    const method = 'GET'
+    const url = `${SERVLETPATH_DATA}/?_verifyrecaptcha=${encodeURIComponent(action)}&g-recaptcha-token=${encodeURIComponent(token)}`
+    let response: Response
+    try {
+      response = await this.requestVtecx(method, url)
+    } catch (e) {
+      throw newFetchError(e, true)
+    }
+    // レスポンスのエラーチェック
+    await checkVtecxResponse(response)
+    // vte.cxからのレスポンスを戻り値の型に変換（title は文字列 "true"/"false" のためboolean変換）
+    const data = await getJson(response)
+    const valid: boolean = data.feed.title === 'true'
+    return {
+      valid,
+      action,
+      reason: valid ? undefined : data.feed.subtitle,
+    }
   }
 
   /**
