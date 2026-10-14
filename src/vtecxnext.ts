@@ -5228,14 +5228,51 @@ const checkVtecxResponse = async (response: Response): Promise<void> => {
   } else {
     //console.log(`[vtecxnext checkVtecxResponse] error.`)
     // エラー
-    const data = await response.json()
     let message
-    if (data && data.feed) {
-      message = data.feed.title
+    const contentType = response.headers.get('content-type') ?? ''
+    if (contentType.toLowerCase().startsWith('text/html')) {
+      // Jetty等でサーブレット到達前にエラーとなった場合、HTMLのエラーページが返る。
+      // titleをエラーメッセージとする。
+      try {
+        message = getHtmlTitle(await response.text())
+      } catch (e) {
+        message = undefined
+      }
+    } else {
+      // ボディが空の場合などJSONでないことがあるため、パースエラーは無視する。
+      let data
+      try {
+        data = await response.json()
+      } catch (e) {
+        data = undefined
+      }
+      if (data && data.feed) {
+        message = data.feed.title
+      }
     }
     message = message ?? `status=${response.status}`
     throw new VtecxNextError(response.status, message)
   }
+}
+
+/**
+ * HTMLからtitleの値を取得する。
+ * @param html HTML文字列
+ * @returns titleの値。取得できない場合undefined。
+ */
+const getHtmlTitle = (html: string): string|undefined => {
+  const match = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)
+  if (!match) {
+    return undefined
+  }
+  const title = match[1]
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&')
+    .trim()
+  return title || undefined
 }
 
 /**
