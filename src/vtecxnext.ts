@@ -17,6 +17,7 @@ const VTECX_SERVICENAME = process.env.VTECX_SERVICENAME ?? ''
 const SERVLETPATH_DATA = '/d'
 const SERVLETPATH_PROVIDER = '/p'
 const SERVLETPATH_OAUTH = '/o'
+const SERVLETPATH_PASSKEY = '/k'
 /** header : nextpage */
 const HEADER_NEXTPAGE = 'x-vtecx-nextpage'
 /** The number of cursors to create (for practical paging) */
@@ -884,15 +885,22 @@ export class VtecxNext {
    * @param uri key and conditions
    * @param targetService target service name (for service linkage)
    * @return feed (entry array)
+   * @throws FetchLimitExceededError if the search exceeds the fetch limit (_fetch.limit) and the result is incomplete (status 206)
    */
-  getFeed = async (uri: string, targetService?: string): Promise<Entry[]|undefined> => {
+  getFeed =async (uri: string, targetService?: string): Promise<Entry[]|undefined> => {
     //console.log('[vtecxnext getFeed] start.')
     const vtecxRes: VtecxResponse<Entry[]|undefined> = await this.getFeedResponse(uri, targetService)
+    if (vtecxRes.status === 206) {
+      // 検索の走査件数が上限(_fetch.limit)を超え、結果が欠けている場合は例外
+      throw new FetchLimitExceededError(vtecxRes.header?.[HEADER_NEXTPAGE], vtecxRes.data ?? undefined)
+    }
     return vtecxRes.data
   }
 
   /**
    * get feed
+   * If the search exceeds the fetch limit (_fetch.limit), the status is 206 (Partial Content) and the result is incomplete.
+   * In that case, get the rest with the cursor in the header. (x-vtecx-nextpage)
    * @param uri key and conditions
    * @param targetService target service name (for service linkage)
    * @return feed (entry array). Returns a cursor in the header if more data is available. (x-vtecx-nextpage)
@@ -3332,6 +3340,245 @@ export class VtecxNext {
   }
 
   /**
+   * register or change login user's email address (contributor.email).
+   * Sends a verification code to the new email address.
+   * Users whose account is in email format cannot use this API. Use changeaccount instead.
+   * @param email new email address
+   * @param mail mail title and body (optional). If not specified, /_settings/changeemail is used.
+   * @return message feed
+   */
+  changeemail = async (email: string, mail?: Entry): Promise<MessageResponse> => {
+    //console.log(`[vtecxnext changeemail] start.`)
+    // 入力チェック
+    checkNotNull(email, 'email')
+    const entry: Entry = { ...(mail ?? {}), contributor: [{ email: email }] }
+    const feed = [entry]
+    // vte.cxへリクエスト
+    const method = 'PUT'
+    const url = `${SERVLETPATH_DATA}/?_changeemail`
+    let response: Response
+    try {
+      response = await this.requestVtecx(method, url, JSON.stringify(feed))
+    } catch (e) {
+      throw newFetchError(e, true)
+    }
+    // vte.cxからのset-cookieを転記
+    this.setCookie(response)
+    // レスポンスのエラーチェック
+    await checkVtecxResponse(response)
+    return await getJson(response)
+  }
+
+  /**
+   * verify to register or change login user's email address
+   * @param verifyCode verify code
+   * @return message feed
+   */
+  changeemail_verify = async (verifyCode: string): Promise<MessageResponse> => {
+    //console.log(`[vtecxnext changeemail_verify] start.`)
+    // 入力値チェック
+    checkNotNull(verifyCode, 'verify code')
+    // vte.cxへリクエスト
+    const method = 'PUT'
+    const url = `${SERVLETPATH_DATA}/?_changeemail_verify=${encodeURIComponent(verifyCode)}`
+    let response: Response
+    try {
+      response = await this.requestVtecx(method, url)
+    } catch (e) {
+      throw newFetchError(e, true)
+    }
+    // vte.cxからのset-cookieを転記
+    this.setCookie(response)
+    // レスポンスのエラーチェック
+    await checkVtecxResponse(response)
+    return await getJson(response)
+  }
+
+  /**
+   * send a verification code to the login user's email address to register a passkey.
+   * @param mail mail title and body (optional). If not specified, /_settings/passkeyverify is used.
+   * @return message feed
+   */
+  passkeySendVerifyCode = async (mail?: Entry): Promise<MessageResponse> => {
+    //console.log(`[vtecxnext passkeySendVerifyCode] start.`)
+    // vte.cxへリクエスト
+    const method = 'POST'
+    const url = `${SERVLETPATH_DATA}/?_passkeyverifycode`
+    const body = mail ? JSON.stringify([mail]) : undefined
+    let response: Response
+    try {
+      response = await this.requestVtecx(method, url, body)
+    } catch (e) {
+      throw newFetchError(e, true)
+    }
+    // vte.cxからのset-cookieを転記
+    this.setCookie(response)
+    // レスポンスのエラーチェック
+    await checkVtecxResponse(response)
+    return await getJson(response)
+  }
+
+  /**
+   * get passkey registration options (PublicKeyCredentialCreationOptionsJSON).
+   * @param verifyCode verification code sent by passkeySendVerifyCode
+   * @return registration options (JSON string)
+   */
+  passkeyRegisterOptions = async (verifyCode: string): Promise<string> => {
+    //console.log(`[vtecxnext passkeyRegisterOptions] start.`)
+    // 入力値チェック
+    checkNotNull(verifyCode, 'verify code')
+    // vte.cxへリクエスト
+    const method = 'POST'
+    const url = `${SERVLETPATH_DATA}/?_passkeyregisteroptions`
+    const body = JSON.stringify({ feed: { title: verifyCode } })
+    let response: Response
+    try {
+      response = await this.requestVtecx(method, url, body)
+    } catch (e) {
+      throw newFetchError(e, true)
+    }
+    // vte.cxからのset-cookieを転記
+    this.setCookie(response)
+    // レスポンスのエラーチェック
+    await checkVtecxResponse(response)
+    const data = await getJson(response)
+    return getSummaryOfFirstEntry(data)
+  }
+
+  /**
+   * register a passkey.
+   * @param registrationResponse result of navigator.credentials.create() (RegistrationResponseJSON string)
+   * @param title display name (optional)
+   * @return registered passkey entry (without public key)
+   */
+  createPasskey = async (registrationResponse: string, title?: string): Promise<Entry> => {
+    //console.log(`[vtecxnext createPasskey] start.`)
+    // 入力値チェック
+    checkNotNull(registrationResponse, 'registration response')
+    const entry: Entry = { summary: registrationResponse }
+    if (title) {
+      entry.title = title
+    }
+    // vte.cxへリクエスト
+    const method = 'POST'
+    const url = `${SERVLETPATH_DATA}/?_createpasskey`
+    let response: Response
+    try {
+      response = await this.requestVtecx(method, url, JSON.stringify([entry]))
+    } catch (e) {
+      throw newFetchError(e, true)
+    }
+    // vte.cxからのset-cookieを転記
+    this.setCookie(response)
+    // レスポンスのエラーチェック
+    await checkVtecxResponse(response)
+    const data = await getJson(response)
+    return Array.isArray(data) ? data[0] : data
+  }
+
+  /**
+   * get passkey login options (PublicKeyCredentialRequestOptionsJSON).
+   * Can be called without login. (APIKey is required)
+   * @return login options (JSON string)
+   */
+  passkeyLoginOptions = async (): Promise<string> => {
+    //console.log(`[vtecxnext passkeyLoginOptions] start.`)
+    // vte.cxへリクエスト
+    const method = 'POST'
+    const url = `${SERVLETPATH_PASSKEY}/login_options`
+    let response: Response
+    try {
+      response = await this.requestVtecx(method, url)
+    } catch (e) {
+      throw newFetchError(e, true)
+    }
+    // vte.cxからのset-cookieを転記
+    this.setCookie(response)
+    // レスポンスのエラーチェック
+    await checkVtecxResponse(response)
+    const data = await getJson(response)
+    return getSummaryOfFirstEntry(data)
+  }
+
+  /**
+   * login with passkey.
+   * If the login is successful, sets the authentication information in a cookie.
+   * @param authenticationResponse result of navigator.credentials.get() (AuthenticationResponseJSON string)
+   * @return status and message
+   */
+  passkeyLogin = async (authenticationResponse: string): Promise<StatusMessage> => {
+    //console.log(`[vtecxnext passkeyLogin] start.`)
+    // 入力チェック
+    checkNotNull(authenticationResponse, 'Authentication information')
+    // ログイン
+    const method = 'POST'
+    const url = `${SERVLETPATH_PASSKEY}/login`
+    const body = JSON.stringify([{ summary: authenticationResponse }])
+    let response: Response
+    try {
+      response = await this.requestVtecx(method, url, body)
+    } catch (e) {
+      throw newFetchError(e, true)
+    }
+    // vte.cxからのset-cookieを転記
+    this.setCookie(response)
+    // 引き続きAPIで処理を行う場合のため、set-cookie情報を保持しておく
+    this.setLoginCookie(response)
+    const data = await response.json()
+    return { status: response.status, message: data.feed.title }
+  }
+
+  /**
+   * get passkeys of the login user.
+   * @param account target account (for user admin)
+   * @return passkey entries (without public key)
+   */
+  getPasskeys = async (account?: string): Promise<Entry[]> => {
+    //console.log(`[vtecxnext getPasskeys] start.`)
+    // vte.cxへリクエスト
+    const method = 'GET'
+    const url = `${SERVLETPATH_DATA}/?_getpasskeys${account ? '=' + encodeURIComponent(account) : ''}`
+    let response: Response
+    try {
+      response = await this.requestVtecx(method, url)
+    } catch (e) {
+      throw newFetchError(e, true)
+    }
+    // vte.cxからのset-cookieを転記
+    this.setCookie(response)
+    // レスポンスのエラーチェック
+    await checkVtecxResponse(response)
+    return await getJson(response)
+  }
+
+  /**
+   * delete a passkey.
+   * @param credentialId credentialId. '*' deletes all passkeys of the specified account (for user admin).
+   * @param account target account (for user admin)
+   * @return message feed
+   */
+  deletePasskey = async (credentialId: string, account?: string): Promise<MessageResponse> => {
+    //console.log(`[vtecxnext deletePasskey] start.`)
+    // 入力値チェック
+    checkNotNull(credentialId, 'credentialId')
+    // vte.cxへリクエスト
+    const method = 'DELETE'
+    const accountParam = account ? `&_account=${encodeURIComponent(account)}` : ''
+    const url = `${SERVLETPATH_DATA}/?_deletepasskey=${encodeURIComponent(credentialId)}${accountParam}`
+    let response: Response
+    try {
+      response = await this.requestVtecx(method, url)
+    } catch (e) {
+      throw newFetchError(e, true)
+    }
+    // vte.cxからのset-cookieを転記
+    this.setCookie(response)
+    // レスポンスのエラーチェック
+    await checkVtecxResponse(response)
+    return await getJson(response)
+  }
+
+  /**
    * get user status
    * @param account account
    * @return user status
@@ -5132,6 +5379,23 @@ export class FetchError extends VtecxNextError {
 }
 
 /**
+ * Fetch limit exceeded Error
+ * The search exceeded the fetch limit (_fetch.limit) and the result is incomplete. (status 206)
+ */
+export class FetchLimitExceededError extends VtecxNextError {
+  /** cursor for the rest (x-vtecx-nextpage). Add p={nextpage} to the URI to get the rest. */
+  nextpage?: string
+  /** entries retrieved before the search stopped (fewer than requested, possibly none) */
+  entries?: Entry[]
+  constructor(nextpage?: string, entries?: Entry[]) {
+    super(206, 'The search exceeded the fetch limit. The result is incomplete.')
+    this.name = 'FetchLimitExceededError'
+    this.nextpage = nextpage
+    this.entries = entries
+  }
+}
+
+/**
  * VtecxNextError型かどうかチェック
  * インターフェースの判定には型ガード関数を使う
  * @param value チェックオブジェクト
@@ -5152,6 +5416,19 @@ export const isVtecxNextError = (value: unknown): value is VtecxNextError => {
     return false
   }
   return true
+}
+
+/**
+ * FetchLimitExceededError型かどうかチェック
+ * @param value チェックオブジェクト
+ * @returns FetchLimitExceededError型の場合true
+ */
+export const isFetchLimitExceededError = (value: unknown): value is FetchLimitExceededError => {
+  if (!isVtecxNextError(value)) {
+    return false
+  }
+  // nameとstatusで判定する (バンドル等でクラスが重複してもinstanceofに頼らない)
+  return value.name === 'FetchLimitExceededError' && value.status === 206
 }
 
 //---------------------------------------------
@@ -5342,6 +5619,26 @@ const getJson = async (response: Response): Promise<any> => {
     }
     throw new VtecxNextError(500, errMsg)
   }
+}
+
+/**
+ * レスポンスデータの先頭エントリーのsummaryを取得.
+ * Passkeyの登録オプション・ログインオプション(JSON文字列)の取得に使用する。
+ * レスポンスはエントリーの配列、またはfeed形式のどちらにも対応する。
+ * @param data レスポンスデータ
+ * @returns 先頭エントリーのsummary
+ */
+const getSummaryOfFirstEntry = (data: any): string => {
+  let entry: any = undefined
+  if (Array.isArray(data)) {
+    entry = data[0]
+  } else if (data && data.feed && Array.isArray(data.feed.entry)) {
+    entry = data.feed.entry[0]
+  }
+  if (!entry || !entry.summary) {
+    throw new VtecxNextError(500, 'The response does not contain the options.')
+  }
+  return entry.summary
 }
 
 /**
