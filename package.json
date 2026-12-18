@@ -1,6 +1,6 @@
 {
   "name": "@vtecx/vtecxnext",
-  "version": "4.0.0",
+  "version": "4.0.1",
   "description": "vte.cx Next.js api",
   "main": "dist/index.js",
   "files": [

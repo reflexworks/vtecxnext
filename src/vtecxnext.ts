@@ -17,6 +17,10 @@ const VTECX_SERVICENAME = process.env.VTECX_SERVICENAME ?? ''
 const SERVLETPATH_DATA = '/d'
 const SERVLETPATH_PROVIDER = '/p'
 const SERVLETPATH_OAUTH = '/o'
+/** Cookie name : OAuth state (Binds the OAuth authorization request to the browser) */
+const COOKIE_OAUTH_STATE = 'VTECX_OAUTH_STATE'
+/** Max-Age (seconds) of the OAuth state cookie */
+const COOKIE_OAUTH_STATE_MAXAGE = 600
 const SERVLETPATH_PASSKEY = '/k'
 /** header : nextpage */
 const HEADER_NEXTPAGE = 'x-vtecx-nextpage'
@@ -166,6 +170,7 @@ export type ContentSignedUrl = {
   key: string
 }
 
+/** @deprecated No longer used. Token exchange is performed by vte.cx. */
 export interface OAuthInfo {
   client_id?: string
   client_secret?: string
@@ -174,6 +179,7 @@ export interface OAuthInfo {
   access_token?: string
 }
 
+/** @deprecated No longer used. Token exchange is performed by vte.cx. */
 export interface OAuthUserInfo {
   guid?: string
   nickname?: string
@@ -216,6 +222,8 @@ export class VtecxNext {
   private resStatus: number = 200
   /** Response headers */
   private resHeaders: any = {}
+  /** Additional Set-Cookie headers (each value is output as a separate Set-Cookie header) */
+  private resSetCookies: string[] = []
   /** binary data */
   private bufferData: ArrayBuffer | null = null
   /** Access Token (for batch) */
@@ -460,9 +468,16 @@ export class VtecxNext {
       }
     }
     //console.log(`[vtecxnext response] resHeaders = ${JSON.stringify(this.resHeaders)}`)
+    const headers = new Headers()
+    for (const name in this.resHeaders) {
+      headers.set(name, this.resHeaders[name])
+    }
+    for (const setCookieVal of this.resSetCookies) {
+      headers.append('set-cookie', setCookieVal)
+    }
     return new Response(resData, {
       status: this.resStatus,
-      headers: this.resHeaders
+      headers: headers
     })
   }
 
@@ -4333,29 +4348,26 @@ export class VtecxNext {
 
   /**
    * OAuth authorization request to LINE.
-   * If the OAuth request is successful, this module retains the redirect information.
+   * If the OAuth request is successful, this module retains the redirect information
+   * (302 redirect to the LINE authorization page) and the state cookie.
+   * Return the response with `response()`.
+   * @return true
+   * @throws VtecxNextError if the request fails (e.g. the OAuth settings are not configured)
    */
   oauthLine = async (): Promise<boolean> => {
-    const provider = 'line'
-    const oauthUrl = 'https://access.line.me/oauth2/v2.1/authorize'
-    return await this.oauth(provider, oauthUrl)
+    return await this.oauth('line')
   }
 
   /**
-   * OAuth authorization request to LINE
+   * OAuth callback from LINE.
+   * Links the LINE user with the vte.cx user (registers the user on the first login) and logs in.
+   * The session cookie is retained in this module. Return the response with `response()`.
+   * @return true if logged in.
+   *         false if two-factor authentication (TOTP) is required. In this case, call `loginWithTotp` next.
+   * @throws VtecxNextError if the login fails
    */
   oauthCallbackLine = async (): Promise<boolean> => {
-    // OAuthアクセストークン、OAuth情報を取得
-    const provider = 'line'
-    const accesstokenUrl = 'https://api.line.me/oauth2/v2.1/token'
-    const oauthInfo = await this.oauthGetAccesstoken(provider, accesstokenUrl)
-
-    // ユーザ識別情報を取得
-    const userInfo = await this.oauthGetUserinfoLine(oauthInfo)
-
-    // vte.cxユーザと連携・ログイン
-    await this.oauthLink(provider, userInfo)
-    return true
+    return await this.oauthCallback('line')
   }
 
   /**
@@ -4967,24 +4979,22 @@ export class VtecxNext {
   }
 
   /**
-   * OAuth authorization request
+   * OAuth authorization request.
+   * vte.cx generates the state and the authorization request URL (including PKCE code_challenge).
+   * The state is also saved in an HttpOnly cookie to bind the request to this browser.
    * @param provider OAuth provider name
-   * @param oauthUrl OAuth authorization request url
    * @return true
    */
-  private oauth = async (provider: string, oauthUrl: string): Promise<boolean> => {
-    //console.log(`[vtecxnext oauth] start. provider=${provider} oauthUrl=${oauthUrl}`)
+  private oauth = async (provider: string): Promise<boolean> => {
+    //console.log(`[vtecxnext oauth] start. provider=${provider}`)
     if (!this.req) {
       throw new VtecxNextError(421, 'Request is required.')
     }
-
-    // TODO reCAPTCHAを必須とすべき?
-
     // 入力チェック
     checkNotNull(provider, 'OAuth provider')
-    // vte.cxへリクエスト (state取得)
+    // vte.cxへリクエスト (state・認可リクエストURL取得)
     const method = 'POST'
-    const url = `${SERVLETPATH_OAUTH}/${provider}/create_state`
+    const url = `${SERVLETPATH_OAUTH}/${encodeURIComponent(provider)}/create_state`
     let response: Response
     try {
       response = await this.requestVtecx(method, url)
@@ -4993,220 +5003,99 @@ export class VtecxNext {
     }
     // レスポンスのエラーチェック
     await checkVtecxResponse(response)
-    // 戻り値
     const data = await getJson(response)
-    // state生成
-    if (!data || !data.feed || !data.feed.title) {
-      throw new VtecxNextError(401, `Could not generate state.`)
+    const state = data?.feed?.title
+    if (!state) {
+      throw new VtecxNextError(401, 'Could not generate state.')
     }
-    //console.log(`[vtecxnext oauth] response data=${JSON.stringify(data)}`)
-    const state = data.feed.title
-    const client_id = data.feed.subtitle
-    const redirect_uri = data.feed.link[0].___href
-    //const origin = getOrigin(oauthUrl)
-    // 認可リクエストリダイレクトURL生成
-    //console.log(`[vtecxnext oauth] redirect_uri=${redirect_uri}`)
-    //console.log(`[vtecxnext oauth] origin=${origin}`)
-    const authorizationUrl = `${oauthUrl}?response_type=code&client_id=${client_id}&redirect_uri=${encodeURIComponent(redirect_uri)}&state=${state}&scope=profile`
-    //console.log(`[vtecxnext oauth] authorizationUrl=${authorizationUrl}`)
-    //res.setHeader('Location', authorizationUrl)
+    const clientId = data.feed.subtitle
+    const redirectUri = getLinkHref(data.feed.link, 'self')
+    const authorizationUrl = getLinkHref(data.feed.link, 'alternate')
+    if (!clientId || !redirectUri || !authorizationUrl) {
+      throw new VtecxNextError(500, 'OAuth settings are incomplete. (client_id, redirect_uri or authorization url)')
+    }
+    // stateをCookieに保存 (コールバック時に照合する)
+    this.resSetCookies.push(createOAuthStateCookie(state, this.isSecureRequest(), COOKIE_OAUTH_STATE_MAXAGE))
+    // 認可リクエストURLへリダイレクト
     this.setResponseHeader('Location', authorizationUrl)
-    //res.setHeader('Access-Control-Allow-Origin', origin)
-    //res.setHeader('Access-Control-Allow-Method', 'GET, OPTIONS')
-    //console.log(`[vtecxnext oauth] response headers=${JSON.stringify(res.getHeaders())}`)
-    //res.writeHead(302)
     this.resStatus = 302
-    //res.end()
     return true
   }
 
   /**
-   * OAuth authorization request
+   * OAuth callback.
+   * Checks the state with the state cookie, then sends the authorization code to vte.cx.
+   * vte.cx exchanges the code for an access token, gets the user information, links the user and logs in.
    * @param provider OAuth provider name
-   * @param oauthUrl OAuth get accesstoken request url
-   * @return {'client_id', 'client_secret', 'redirect_uri', 'state', 'access_token'}
+   * @return true if logged in. false if two-factor authentication (TOTP) is required.
    */
-  private oauthGetAccesstoken = async (provider: string, accesstokenUrl: string): Promise<OAuthInfo> => {
-    //console.log(`[vtecxnext oauthGetAccesstoken] start. provider=${provider} oauthUrl=${accesstokenUrl}`)
+  private oauthCallback = async (provider: string): Promise<boolean> => {
+    //console.log(`[vtecxnext oauthCallback] start. provider=${provider}`)
     if (!this.req) {
       throw new VtecxNextError(421, 'Request is required.')
     }
-
-    // stateチェック
-    //const parseUrl = urlmodule.parse(this.req.url ?? '', true)
-    //const state = parseUrl.query.state
-    //const code = parseUrl.query.code
-    const url = this.req.nextUrl
-    const searchParams = url.searchParams
+    const searchParams = this.req.nextUrl.searchParams
+    const error = searchParams.get('error')
     const state = searchParams.get('state')
     const code = searchParams.get('code')
+    const cookieState = this.req.cookies.get(COOKIE_OAUTH_STATE)?.value
+    // stateのCookieは一度だけ使用するため、結果にかかわらず削除する。
+    this.resSetCookies.push(createOAuthStateCookie('', this.isSecureRequest(), 0))
 
-    if (!state) {
-      throw new VtecxNextError(401, `Could not get state on redirect.`)
-    }
-    if (!code) {
-      throw new VtecxNextError(401, `Could not get code on redirect.`)
-    }
-
-    // vte.cxへリクエスト (stateチェック)
-    const vtecxMethod = 'POST'
-    const vtecxUrl = `${SERVLETPATH_OAUTH}/${provider}/check_state?state=${state}`
-    //console.log(`[vtecxnext oauthGetAccesstoken] vtecxUrl=${vtecxUrl}`)
-    let vtecxResponse: Response
-    try {
-      vtecxResponse = await this.requestVtecx(vtecxMethod, vtecxUrl)
-    } catch (e) {
-      throw newFetchError(e, true)
-    }
-    //console.log(`[vtecxnext oauthGetAccesstoken] check_state response status=${vtecxResponse.status}`)
-    // vte.cxからのset-cookieを転記
-    this.setCookie(vtecxResponse)
-    // レスポンスのエラーチェック
-    await checkVtecxResponse(vtecxResponse)
-    // 戻り値
-    const data = await getJson(vtecxResponse)
-    // stateチェック
-    if (!data || !data.feed || !data.feed.title) {
-      throw new VtecxNextError(401, `Invalid state.`)
-    }
-    const client_id = data.feed.subtitle
-    const client_secret = data.feed.rights
-    const redirect_uri = data.feed.link[0].___href
-    //console.log(`[vtecxnext oauthGetAccesstoken] client_id=${client_id}`)
-    //console.log(`[vtecxnext oauthGetAccesstoken] client_secret=${client_secret}`)
-    //console.log(`[vtecxnext oauthGetAccesstoken] redirect_uri=${redirect_uri}`)
-    const encodeRedirect_uri = encodeURIComponent(redirect_uri)
-    //console.log(`[vtecxnext oauthGetAccesstoken] encode redirect_uri=${encodeRedirect_uri}`)
-
-    // アクセストークン取得URL生成
-    const accesstokenMethod = 'POST'
-    const accessTokenData = {
-      grant_type: 'authorization_code',
-      code: code,
-      redirect_uri: redirect_uri,
-      client_id: client_id,
-      client_secret: client_secret
-    }
-    const accesstokenBody = createURLSearchParams(accessTokenData).toString()
-
-    //const accesstokenBodyStr = `grant_type=authorization_code&code=${code}&redirect_uri=${encodeRedirect_uri}&client_id=${client_id}&client_secret=${client_secret}`
-    //console.log(`[vtecxnext oauthGetAccesstoken] accesstokenUrl=${accesstokenUrl}`)
-    //console.log(`[vtecxnext oauthGetAccesstoken] accesstokenBodyStr=${accesstokenBodyStr}`)
-    //const accesstokenBody = Buffer.from(accesstokenBodyStr, 'utf-8')
-    const requestInit: RequestInit = {
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'Content-Length': String(accesstokenBody.length)
-      },
-      body: accesstokenBody,
-      method: accesstokenMethod,
-      cache: 'no-cache'
-    }
-
-    let accesstokenResponse: Response
-    try {
-      accesstokenResponse = await fetchProc(accesstokenUrl, requestInit)
-    } catch (e) {
-      throw newFetchError(e, false)
-    }
-    if (accesstokenResponse.status !== 200) {
-      const errorInfo = await accesstokenResponse.json()
-      //console.log(`[vtecxnext oauthGetAccesstoken] Get accesstoken failed. ${JSON.stringify(errorInfo)}`)
-      const errMsg = `${'error' in errorInfo ? errorInfo.error + '. ' : ''} ${'error_description' in errorInfo ? errorInfo.error_description : ''}`
+    if (error) {
+      // 認可されなかった場合 (ユーザがキャンセルした場合など)
+      const errorDescription = searchParams.get('error_description')
       throw new VtecxNextError(
         401,
-        `Get accesstoken failed. status=${accesstokenResponse.status} ${errMsg}`
+        `OAuth authorization failed. error=${error}${errorDescription ? ' ' + errorDescription : ''}`
       )
     }
-    const accesstokenInfo = await accesstokenResponse.json()
-    const access_token = accesstokenInfo.access_token
-    if (!access_token) {
-      throw new VtecxNextError(401, `Get accesstoken failed.`)
+    if (!state) {
+      throw new VtecxNextError(401, 'Could not get state on redirect.')
+    }
+    if (!code) {
+      throw new VtecxNextError(401, 'Could not get code on redirect.')
+    }
+    // stateとCookieの照合 (このブラウザで開始した認可リクエストかどうか)
+    if (!cookieState || cookieState !== state) {
+      throw new VtecxNextError(401, 'Invalid state.')
     }
 
-    return {
-      client_id: client_id,
-      client_secret: client_secret,
-      redirect_uri: redirect_uri,
-      state: state,
-      access_token: access_token
-    }
-  }
-
-  /**
-   * OAuth get userinfo request
-   * @param oauthInfo OAuth info {'client_id', 'client_secret', 'redirect_uri', 'state', 'access_token'}
-   * @return userinfo {'guid', 'nickname', 'state'}
-   */
-  private oauthGetUserinfoLine = async (oauthInfo: OAuthInfo): Promise<OAuthUserInfo> => {
-    //console.log(`[vtecxnext oauthGetUserinfoLine] start. oauthInfo=${JSON.stringify(oauthInfo)}`)
-
-    // LINEユーザ識別情報取得リクエスト
-    const url = 'https://api.line.me/v2/profile'
-    const method = 'GET'
-    const headers = { Authorization: `Bearer ${oauthInfo.access_token}` }
-    //console.log(`[vtecxnext oauthGetUserinfoLine] url=${url}`)
-    const requestInit: RequestInit = {
-      headers: headers,
-      method: method,
-      cache: 'no-cache'
-    }
-    let response: Response
-    try {
-      response = await fetchProc(url, requestInit)
-    } catch (e) {
-      throw newFetchError(e, false)
-    }
-
-    if (response.status !== 200) {
-      throw new VtecxNextError(401, `Get user information failed. status=${response.status}`)
-    }
-    const userInfo = await response.json()
-    const guid = 'userId' in userInfo ? userInfo.userId : undefined
-    const nickname = 'displayName' in userInfo ? userInfo.displayName : ''
-    if (!guid) {
-      throw new VtecxNextError(401, `Get user information failed. `)
-    }
-    return {
-      guid: guid,
-      nickname: nickname,
-      state: oauthInfo.state
-    }
-  }
-
-  /**
-   * OAuth user link.
-   * @param provider OAuth provider name
-   * @param userInfo user info
-   * @return true if log in has been successful.
-   */
-  private oauthLink = async (provider: string, userInfo: OAuthUserInfo): Promise<boolean> => {
-    //console.log(`[vtecxnext oauthLink] start. userInfo=${JSON.stringify(userInfo)}`)
-    // OAuthリンク・ログイン
-    // reCAPTCHA tokenは任意
-    //const param = reCaptchaToken ? `&g-recaptcha-token=${encodeURIComponent(reCaptchaToken)}` : ''
-    const param = ''
+    // vte.cxへリクエスト (トークン交換・ユーザ紐付け・ログイン)
+    // 信頼できる端末(2段階認証省略)の判定にブラウザのCookieを使用するため、requestVtecxでCookieを転送する。
     const method = 'POST'
-    const url = `${SERVLETPATH_OAUTH}/${provider}/link?state=${userInfo.state}${param}`
-    const reqFeed = [{ title: userInfo.guid, subtitle: userInfo.nickname }]
+    const url = `${SERVLETPATH_OAUTH}/${encodeURIComponent(provider)}/link?state=${encodeURIComponent(state)}`
+    const reqFeed = [{ summary: code }]
     let response: Response
     try {
-      response = await this.fetchVtecx(method, url, {}, JSON.stringify(reqFeed))
+      response = await this.requestVtecx(method, url, JSON.stringify(reqFeed))
     } catch (e) {
       throw newFetchError(e, true)
     }
-    const feed = await response.json()
     // vte.cxからのset-cookieを転記
     this.setCookie(response)
-    // レスポンスのエラーチェック
-    let isLoggedin
-    if (response.status < 400) {
-      isLoggedin = true
-    } else {
-      isLoggedin = false
+    if (response.status === 203) {
+      // 2段階認証が必要 (仮認証)
+      return false
     }
-    //console.log(`[vtecxnext oauthLink] end. status=${response.status} message=${feed.feed.title}`)
-    return isLoggedin
+    // レスポンスのエラーチェック
+    await checkVtecxResponse(response)
+    return true
+  }
+
+  /**
+   * Whether the request is HTTPS (for the Secure attribute of cookies).
+   * @return true if the request is HTTPS
+   */
+  private isSecureRequest = (): boolean => {
+    if (!this.req) {
+      return false
+    }
+    const forwardedProto = this.req.headers.get('x-forwarded-proto')
+    if (forwardedProto) {
+      return forwardedProto.split(',')[0].trim().toLowerCase() === 'https'
+    }
+    return this.req.nextUrl.protocol === 'https:'
   }
 
   /**
@@ -5776,6 +5665,31 @@ const createURLSearchParams = (data: any) => {
  * @param setCookieVal set-cookie header value
  * @returns cookie pair list
  */
+/**
+ * Get href of the link with the specified rel.
+ * @param links links
+ * @param rel rel
+ * @return href
+ */
+const getLinkHref = (links: any, rel: string): string | undefined => {
+  if (!Array.isArray(links)) {
+    return undefined
+  }
+  const link = links.find((tmpLink: any) => tmpLink && tmpLink.___rel === rel)
+  return link ? link.___href : undefined
+}
+
+/**
+ * Create the Set-Cookie value of the OAuth state.
+ * @param value state (empty to delete)
+ * @param secure true if Secure attribute is added
+ * @param maxAge Max-Age (seconds). 0 to delete.
+ * @return Set-Cookie value
+ */
+const createOAuthStateCookie = (value: string, secure: boolean, maxAge: number): string => {
+  return `${COOKIE_OAUTH_STATE}=${encodeURIComponent(value)}; Path=/; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`
+}
+
 const splitSetCookieHeader = (setCookieVal: string): string[] => {
   const cookies: string[] = []
   let current = ''
