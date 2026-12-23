@@ -1,5 +1,5 @@
 import { NextRequest } from 'next/server'
-import { cookies } from 'next/headers'
+import { cookies, headers as nextHeaders } from 'next/headers'
 import SqlString from 'sqlstring'
 import type { Readable } from 'node:stream'
 
@@ -24,6 +24,10 @@ const COOKIE_OAUTH_STATE_MAXAGE = 600
 const SERVLETPATH_PASSKEY = '/k'
 /** header : nextpage */
 const HEADER_NEXTPAGE = 'x-vtecx-nextpage'
+/** header : API key (for requests that may use the Authorization header for authentication) */
+const HEADER_APIKEY = 'X-APIKEY'
+/** header : client IP address (vte.cx trusts it only with a valid API key) */
+const HEADER_CLIENT_IP = 'X-Vtecx-Client-IP'
 /** The number of cursors to create (for practical paging) */
 const PAGINATION_NUM = 7
 /** pagination memorysort */
@@ -196,6 +200,13 @@ export interface VtecxNextOptions {
   vtecxUrl?: string
   vtecxServiceName?: string
   vtecxApiKey?: string
+  /**
+   * IP address of the end user, sent to vte.cx with every request (used to limit anonymous writes).
+   * If omitted, the first value of the x-forwarded-for request header is used.
+   * Specify it if the hosting environment does not overwrite x-forwarded-for,
+   * or if there is another proxy in front of it.
+   */
+  clientIp?: string
 }
 
 /**
@@ -244,6 +255,8 @@ export class VtecxNext {
   private vtecxServiceName: string = VTECX_SERVICENAME
   /** vte.cx API key */
   private vtecxApiKey: string | undefined = process.env.VTECX_APIKEY
+  /** IP address of the end user */
+  private clientIp: string | undefined
 
   /**
    * constructor
@@ -299,6 +312,9 @@ export class VtecxNext {
     }
     if (options.vtecxApiKey) {
       this.vtecxApiKey = options.vtecxApiKey
+    }
+    if (options.clientIp) {
+      this.clientIp = options.clientIp
     }
   }
 
@@ -1028,9 +1044,10 @@ export class VtecxNext {
    * @param feed entries (JSON)
    * @param uri parent key if not specified in entry
    * @param targetService target service name (for service linkage)
+   * @param reCaptchaToken reCAPTCHA token (required if the service requires it for anonymous writes)
    * @return registed entries
    */
-  post = async (feed: Entry[], uri?: string, targetService?: string): Promise<Entry[]|MessageResponse> => {
+  post = async (feed: Entry[], uri?: string, targetService?: string, reCaptchaToken?: string): Promise<Entry[]|MessageResponse> => {
     //console.log(`[vtecxnext post] start. feed=${feed}`)
     // 入力チェック
     checkNotNull(feed, 'Feed')
@@ -1040,7 +1057,7 @@ export class VtecxNext {
     }
     // vte.cxへリクエスト
     const method = 'POST'
-    const url = `${SERVLETPATH_PROVIDER}${uri ? uri : '/'}?e`
+    const url = `${SERVLETPATH_PROVIDER}${uri ? uri : '/'}?e${editReCaptchaParam(reCaptchaToken)}`
     let response: Response
     try {
       response = await this.requestVtecx(method, url, JSON.stringify(feed), null, targetService)
@@ -1062,6 +1079,7 @@ export class VtecxNext {
    * @param parallel Execute parallel if this param is true. Valid only if 'isbulk' is true.
    * @param async Execute asynchronous if this param is true. Valid only if 'isbulk' is true.
    * @param targetService target service name (for service linkage)
+   * @param reCaptchaToken reCAPTCHA token (required if the service requires it for anonymous writes)
    * @return updated entries
    */
   put = async (
@@ -1069,7 +1087,8 @@ export class VtecxNext {
     isbulk?: boolean,
     parallel?: boolean,
     async?: boolean,
-    targetService?: string
+    targetService?: string,
+    reCaptchaToken?: string
   ): Promise<Entry[]|MessageResponse> => {
     //console.log(`[vtecxnext put] start. feed=${feed}`)
     // 入力チェック
@@ -1080,7 +1099,7 @@ export class VtecxNext {
     if (isbulk) {
       additionalParam = (parallel ? '&_bulk' : '&_bulkserial') + (async ? '&_async' : '')
     }
-    const url = `${SERVLETPATH_PROVIDER}/?e${additionalParam}`
+    const url = `${SERVLETPATH_PROVIDER}/?e${additionalParam}${editReCaptchaParam(reCaptchaToken)}`
     //console.log(`[vtecxnext put] url=${url}`)
     let response: Response
     try {
@@ -2149,9 +2168,10 @@ export class VtecxNext {
    * @param uri parent key if not specified in entry
    * @param tablenames key:entity's prop name, value:BigQuery table name
    * @param async execute async
+   * @param reCaptchaToken reCAPTCHA token (required if the service requires it for anonymous writes)
    * @return registed entries
    */
-  postBDBQ = async (feed: Entry[], uri?: string, tablenames?: {[key: string]: string}, async?: boolean): Promise<Entry[]|MessageResponse> => {
+  postBDBQ = async (feed: Entry[], uri?: string, tablenames?: {[key: string]: string}, async?: boolean, reCaptchaToken?: string): Promise<Entry[]|MessageResponse> => {
     //console.log(`[vtecxnext postBQ] start. async=${async} feed=${feed}`)
     // 入力チェック
     checkNotNull(feed, 'Feed')
@@ -2169,7 +2189,7 @@ export class VtecxNext {
     }
     // vte.cxへリクエスト
     const method = 'POST'
-    const url = `${SERVLETPATH_PROVIDER}${uri ? uri : '/'}?_bdbq${async ? '&_async' : ''}`
+    const url = `${SERVLETPATH_PROVIDER}${uri ? uri : '/'}?_bdbq${async ? '&_async' : ''}${editReCaptchaParam(reCaptchaToken)}`
     let response: Response
     try {
       response = await this.requestVtecx(method, url, JSON.stringify(reqFeed))
@@ -2191,9 +2211,10 @@ export class VtecxNext {
    * @param tablenames key:entity's prop name, value:BigQuery table name
    * @param async execute async
    * @param isbulk Forcibly execute even if it exceeds the upper limit of entries of request feed.
+   * @param reCaptchaToken reCAPTCHA token (required if the service requires it for anonymous writes)
    * @return true if successful
    */
-  putBDBQ = async (feed: Entry[], uri?: string, tablenames?: {[key: string]: string}, async?: boolean, isbulk?: boolean): Promise<Entry[]|MessageResponse> => {
+  putBDBQ = async (feed: Entry[], uri?: string, tablenames?: {[key: string]: string}, async?: boolean, isbulk?: boolean, reCaptchaToken?: string): Promise<Entry[]|MessageResponse> => {
     //console.log(`[vtecxnext putBDBQ] start. feed=${feed}`)
     // 入力チェック
     checkNotNull(feed, 'Feed')
@@ -2212,7 +2233,7 @@ export class VtecxNext {
     }
     // vte.cxへリクエスト
     const method = 'PUT'
-    const url = `${SERVLETPATH_PROVIDER}${uri ? uri : '/'}?_bdbq${async ? '&_async' : ''}${isbulk ? '&_bulk' : ''}`
+    const url = `${SERVLETPATH_PROVIDER}${uri ? uri : '/'}?_bdbq${async ? '&_async' : ''}${isbulk ? '&_bulk' : ''}${editReCaptchaParam(reCaptchaToken)}`
     let response: Response
     try {
       response = await this.requestVtecx(method, url, JSON.stringify(reqFeed))
@@ -3986,9 +4007,10 @@ export class VtecxNext {
    * @param uri key
    * @param bysize true if registering with specified size
    * @param saFormData formData by server action
+   * @param reCaptchaToken reCAPTCHA token (required if the service requires it for anonymous writes)
    * @returns message
    */
-  savefiles = async (uri: string, bysize?: boolean, saFormData?: FormData): Promise<MessageResponse> => {
+  savefiles = async (uri: string, bysize?: boolean, saFormData?: FormData, reCaptchaToken?: string): Promise<MessageResponse> => {
     //console.log(`[vtecxnext savefiles] start. uri=${uri}`)
     if (!this.req && !saFormData) {
       throw new VtecxNextError(421, 'Form data is required.')
@@ -4022,6 +4044,11 @@ export class VtecxNext {
       }
     })
 
+    // ファイルごとにリクエストするが、reCAPTCHAトークンは1回しか検証できない。
+    if (reCaptchaToken && promiseKeyBuffers.length > 1) {
+      throw new VtecxNextError(400, 'Only one file can be saved with a reCAPTCHA token.')
+    }
+
     // vte.cxへリクエスト(buffer取得を待つ。リクエストは非同期。)
     let contentUris: string = ''
     for (const promiseKeyBuffer of promiseKeyBuffers) {
@@ -4029,7 +4056,7 @@ export class VtecxNext {
       const buffer = await promiseKeyBuffer.promiseBuffer
       const method = 'PUT'
       const contentUri = `${uri}${uri.endsWith('/') ? '' : '/'}${key}`
-      const url = `${SERVLETPATH_PROVIDER}${contentUri}?_content${bysize ? '&_bysize' : ''}`
+      const url = `${SERVLETPATH_PROVIDER}${contentUri}?_content${bysize ? '&_bysize' : ''}${editReCaptchaParam(reCaptchaToken)}`
       //console.log(`[vtecxnext savefiles] request. url=${url}`)
       const promiseResponse = this.requestVtecx(method, url, buffer)
       promises.push(promiseResponse)
@@ -4054,10 +4081,11 @@ export class VtecxNext {
    * save files registering with specified size
    * @param uri key
    * @param saFormData formData by server action
+   * @param reCaptchaToken reCAPTCHA token (required if the service requires it for anonymous writes)
    * @returns message
    */
-  savefilesBySize = async (uri: string, saFormData?: FormData): Promise<MessageResponse> => {
-    return this.savefiles(uri, true, saFormData)
+  savefilesBySize = async (uri: string, saFormData?: FormData, reCaptchaToken?: string): Promise<MessageResponse> => {
+    return this.savefiles(uri, true, saFormData, reCaptchaToken)
   }
 
   /**
@@ -4066,10 +4094,11 @@ export class VtecxNext {
    * @param bysize true if registering with specified size
    * @param filename attachment file name
    * @param arrayBuffer content (for batch or server action)
+   * @param reCaptchaToken reCAPTCHA token (required if the service requires it for anonymous writes)
    * @return message
    */
-  putcontent = async (uri: string, filename?: string, arrayBuffer?: ArrayBuffer): Promise<Entry[]> => {
-    return this.putcontentProc(uri, false, filename, arrayBuffer)
+  putcontent = async (uri: string, filename?: string, arrayBuffer?: ArrayBuffer, reCaptchaToken?: string): Promise<Entry[]> => {
+    return this.putcontentProc(uri, false, filename, arrayBuffer, reCaptchaToken)
   }
 
   /**
@@ -4078,13 +4107,15 @@ export class VtecxNext {
    * @param bysize true if registering with specified size
    * @param filename attachment file name
    * @param arrayBuffer content (for batch or server action)
+   * @param reCaptchaToken reCAPTCHA token (required if the service requires it for anonymous writes)
    * @return message
    */
   private putcontentProc = async (
     uri: string,
     bysize?: boolean,
     filename?: string,
-    arrayBuffer?: ArrayBuffer
+    arrayBuffer?: ArrayBuffer,
+    reCaptchaToken?: string
   ): Promise<Entry[]> => {
     //console.log(`[vtecxnext putcontent] start. uri=${uri} content-type:${req.headers['content-type']} content-length:${req.headers['content-length']}`)
     if (!this.req && !arrayBuffer) {
@@ -4094,7 +4125,7 @@ export class VtecxNext {
     checkUri(uri)
     // vte.cxへリクエスト
     const method = 'PUT'
-    const url = `${SERVLETPATH_PROVIDER}${uri}?_content${bysize ? '&_bysize' : ''}`
+    const url = `${SERVLETPATH_PROVIDER}${uri}?_content${bysize ? '&_bysize' : ''}${editReCaptchaParam(reCaptchaToken)}`
     //console.log(`[vtecxnext putcontent] request. url=${url}`)
     const headers: any = { 'Content-Type': this.req?.headers.get('content-type') }
     if (filename) {
@@ -4124,10 +4155,11 @@ export class VtecxNext {
    * upload content registering with specified size
    * @param uri key
    * @param arrayBuffer file array buffer by server action
+   * @param reCaptchaToken reCAPTCHA token (required if the service requires it for anonymous writes)
    * @return message
    */
-  putcontentBySize = async (uri: string, arrayBuffer?: ArrayBuffer): Promise<Entry[]> => {
-    return this.putcontentProc(uri, true, undefined, arrayBuffer)
+  putcontentBySize = async (uri: string, arrayBuffer?: ArrayBuffer, reCaptchaToken?: string): Promise<Entry[]> => {
+    return this.putcontentProc(uri, true, undefined, arrayBuffer, reCaptchaToken)
   }
 
   /**
@@ -4136,9 +4168,10 @@ export class VtecxNext {
    * @param extension extension
    * @param filename attachment file name
    * @param arrayBuffer file array buffer by server action
+   * @param reCaptchaToken reCAPTCHA token (required if the service requires it for anonymous writes)
    * @return numbered key
    */
-  postcontent = async (parenturi: string, extension?: string, filename?: string, arrayBuffer?: ArrayBuffer): Promise<Entry[]> => {
+  postcontent = async (parenturi: string, extension?: string, filename?: string, arrayBuffer?: ArrayBuffer, reCaptchaToken?: string): Promise<Entry[]> => {
     //console.log(`[vtecxnext postcontent] start. parenturi=${parenturi} extension=${extension} filename=${filename}`)
     if (!this.req && !arrayBuffer) {
       throw new VtecxNextError(421, 'Request is required.')
@@ -4147,7 +4180,7 @@ export class VtecxNext {
     checkUri(parenturi)
     // vte.cxへリクエスト
     const method = 'POST'
-    const url = `${SERVLETPATH_PROVIDER}${parenturi}?_content${extension ? '&_ext=' + encodeURIComponent(extension) : ''}`
+    const url = `${SERVLETPATH_PROVIDER}${parenturi}?_content${extension ? '&_ext=' + encodeURIComponent(extension) : ''}${editReCaptchaParam(reCaptchaToken)}`
     //console.log(`[vtecxnext postcontent] request. url=${url}`)
     const headers: any = { 'Content-Type': this.req?.headers.get('content-type') }
     if (filename) {
@@ -4244,15 +4277,16 @@ export class VtecxNext {
    * get signed url for upload content
    * @param uri key
    * @param filename attachment file name
+   * @param reCaptchaToken reCAPTCHA token (required if the service requires it for anonymous writes)
    * @return message
    */
-  getSignedUrlToPutContent = async (uri: string, filename?: string): Promise<ContentSignedUrl> => {
+  getSignedUrlToPutContent = async (uri: string, filename?: string, reCaptchaToken?: string): Promise<ContentSignedUrl> => {
     //console.log(`[vtecxnext getSignedUrlToPutContent] start. uri=${uri} content-type:${req.headers['content-type']} content-length:${req.headers['content-length']}`)
     // キー入力値チェック
     checkUri(uri)
     // vte.cxへリクエスト
     const method = 'PUT'
-    const url = `${SERVLETPATH_PROVIDER}${uri}?_content&_signedurl`
+    const url = `${SERVLETPATH_PROVIDER}${uri}?_content&_signedurl${editReCaptchaParam(reCaptchaToken)}`
     //console.log(`[vtecxnext getSignedUrlToPutContent] request. url=${url}`)
     const headers: any = { 'Content-Type': this.req?.headers?.get('content-type') }
     if (filename) {
@@ -4280,19 +4314,21 @@ export class VtecxNext {
    * get signed url for upload content and numbering
    * @param parenturi parent key
    * @param extension extension
+   * @param reCaptchaToken reCAPTCHA token (required if the service requires it for anonymous writes)
    * @return numbered key
    */
   getSignedUrlToPostContent = async (
     parenturi: string,
     extension?: string,
-    filename?: string
+    filename?: string,
+    reCaptchaToken?: string
   ): Promise<ContentSignedUrl> => {
     //console.log(`[vtecxnext getSignedUrlToPostContent] start. parenturi=${parenturi} content-type:${req.headers['content-type']} content-length:${req.headers['content-length']}`)
     // キー入力値チェック
     checkUri(parenturi)
     // vte.cxへリクエスト
     const method = 'POST'
-    const url = `${SERVLETPATH_PROVIDER}${parenturi}?_content&_signedurl${extension ? '&_ext=' + encodeURIComponent(extension) : ''}`
+    const url = `${SERVLETPATH_PROVIDER}${parenturi}?_content&_signedurl${extension ? '&_ext=' + encodeURIComponent(extension) : ''}${editReCaptchaParam(reCaptchaToken)}`
     //console.log(`[vtecxnext getSignedUrlToPostContent] request. url=${url}`)
     const headers: any = { 'Content-Type': this.req?.headers?.get('content-type') }
     if (filename) {
@@ -5159,6 +5195,30 @@ export class VtecxNext {
   }
 
   /**
+   * 利用者のIPアドレスを取得
+   * コンストラクタのオプション、x-forwarded-forヘッダの先頭の順に参照する。
+   * @returns 利用者のIPアドレス。取得できない場合undefined。
+   */
+  private getClientIp = async (): Promise<string | undefined> => {
+    if (this.clientIp) {
+      return toIp(this.clientIp)
+    }
+    let forwardedFor: string | null = null
+    if (this.req) {
+      forwardedFor = this.req.headers.get('x-forwarded-for')
+    } else if (this.useCookieStore) {
+      // server action用
+      try {
+        forwardedFor = (await nextHeaders()).get('x-forwarded-for')
+      } catch (e) {
+        // リクエストの範囲外(バッチ等)で実行された場合
+        // Do nothing.
+      }
+    }
+    return forwardedFor ? toIp(forwardedFor.split(',')[0]) : undefined
+  }
+
+  /**
    * vte.cxへリクエスト
    * @param method メソッド
    * @param url サーブレットパス以降のURL
@@ -5187,9 +5247,20 @@ export class VtecxNext {
       headers.push(['X-SERVICENAME', this.vtecxServiceName])
     }
     const apiKey = this.vtecxApiKey
-    if (apiKey && !url.startsWith(SERVLETPATH_DATA)) {
-      const apiKeyVal = `APIKey ${apiKey}`
-      headers.push(['Authorization', apiKeyVal])
+    if (apiKey) {
+      if (url.startsWith(SERVLETPATH_DATA)) {
+        // Authorizationヘッダは認証(アクセストークン、TOTP)に使用するため、別のヘッダで送る。
+        // vte.cxはAPIKeyが正しい場合のみ、利用者のIPアドレスを信用する。
+        headers.push([HEADER_APIKEY, apiKey])
+      } else {
+        const apiKeyVal = `APIKey ${apiKey}`
+        headers.push(['Authorization', apiKeyVal])
+      }
+    }
+    // 利用者のIPアドレス (取得できる場合、すべてのリクエストに付加する)
+    const clientIp = await this.getClientIp()
+    if (clientIp) {
+      headers.push([HEADER_CLIENT_IP, clientIp])
     }
 
     //console.log(`[vtecxnext fetchVtecx] headers = ${JSON.stringify(headers)}`)
@@ -5285,6 +5356,20 @@ export class FetchLimitExceededError extends VtecxNextError {
 }
 
 /**
+ * Rate limit Error
+ * The number of anonymous writes exceeded the limit of the service. Nothing has been written. (status 429)
+ */
+export class RateLimitError extends VtecxNextError {
+  /** seconds to wait before retrying (Retry-After) */
+  retryAfter?: number
+  constructor(message: string, retryAfter?: number) {
+    super(429, message)
+    this.name = 'RateLimitError'
+    this.retryAfter = retryAfter
+  }
+}
+
+/**
  * VtecxNextError型かどうかチェック
  * インターフェースの判定には型ガード関数を使う
  * @param value チェックオブジェクト
@@ -5318,6 +5403,19 @@ export const isFetchLimitExceededError = (value: unknown): value is FetchLimitEx
   }
   // nameとstatusで判定する (バンドル等でクラスが重複してもinstanceofに頼らない)
   return value.name === 'FetchLimitExceededError' && value.status === 206
+}
+
+/**
+ * RateLimitError型かどうかチェック
+ * @param value チェックオブジェクト
+ * @returns RateLimitError型の場合true
+ */
+export const isRateLimitError = (value: unknown): value is RateLimitError => {
+  if (!isVtecxNextError(value)) {
+    return false
+  }
+  // nameとstatusで判定する (バンドル等でクラスが重複してもinstanceofに頼らない)
+  return value.name === 'RateLimitError' && value.status === 429
 }
 
 //---------------------------------------------
@@ -5381,6 +5479,25 @@ const isBlank = (val: any): boolean => {
 const isIntegerString = (s: string) => /^[0-9]+$/.test(s)
 
 /**
+ * IPアドレスの形式に整える。
+ * @param s 文字列
+ * @returns IPアドレス。IPアドレスの形式でない場合undefined。
+ */
+const toIp = (s: string): string | undefined => {
+  const ip = s.trim().replace(/^\[(.*)\]$/, '$1')
+  // 文字種のみ確認する。(形式はvte.cxで検証される)
+  return /^[0-9a-fA-F:.]{2,45}$/.test(ip) ? ip : undefined
+}
+
+/**
+ * reCAPTCHAトークンのURLパラメータを編集する。
+ * @param reCaptchaToken reCAPTCHAトークン
+ * @returns URLパラメータ (先頭に&が付く)。トークンの指定がない場合空文字。
+ */
+const editReCaptchaParam = (reCaptchaToken?: string): string =>
+  reCaptchaToken ? `&g-recaptcha-token=${encodeURIComponent(reCaptchaToken)}` : ''
+
+/**
  * vte.cxからのレスポンスが正常かエラーかをチェックする。
  * エラーの場合 VtecxNextError をスローする。
  * @param response Response
@@ -5417,6 +5534,10 @@ const checkVtecxResponse = async (response: Response): Promise<void> => {
       }
     }
     message = message ?? `status=${response.status}`
+    if (response.status === 429) {
+      const retryAfter = response.headers.get('retry-after') ?? ''
+      throw new RateLimitError(message, isIntegerString(retryAfter) ? Number(retryAfter) : undefined)
+    }
     throw new VtecxNextError(response.status, message)
   }
 }
