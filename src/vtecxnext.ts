@@ -3566,7 +3566,7 @@ export class VtecxNext {
 
   /**
    * get passkeys of the login user.
-   * @param account target account (for user admin)
+   * @param account target account (for user admin or group admin)
    * @return passkey entries (without public key)
    */
   getPasskeys = async (account?: string): Promise<Entry[]> => {
@@ -3589,8 +3589,8 @@ export class VtecxNext {
 
   /**
    * delete a passkey.
-   * @param credentialId credentialId. '*' deletes all passkeys of the specified account (for user admin).
-   * @param account target account (for user admin)
+   * @param credentialId credentialId. '*' deletes all passkeys of the specified account (for user admin or group admin).
+   * @param account target account (for user admin or group admin)
    * @return message feed
    */
   deletePasskey = async (credentialId: string, account?: string): Promise<MessageResponse> => {
@@ -4460,7 +4460,8 @@ export class VtecxNext {
 
   /**
    * delete TOTP
-   * @param account target account (for service admin user)
+   * If another user's account is specified, the trusted devices of the user are also invalidated.
+   * @param account target account (for user admin, or group admin who can update the user)
    * @return message
    */
   deleteTotp = async (account?: string): Promise<MessageResponse> => {
@@ -4873,44 +4874,13 @@ export class VtecxNext {
         this.resHeaders['set-cookie'] = setCookieVal
         if (this.cookieStore) {
           // server action用
-          //console.log(`[vtecxnext setCookie] server action用`)
-          const idx = setCookieVal.indexOf('=')
-          const name = setCookieVal.substring(0, idx)
-          const parts = setCookieVal.substring(idx + 1).split(';')
-          // 最初は値
-          const value = parts[0]
-          const options:{[name:string]: any} = {
-            'name': name,
-            'value': value
-          }
-
-          const len = parts.length
-          for (let i = 1; i < len; i++) {
-            const tmp = parts[i].trim()
-            const tmpIdx = tmp.indexOf('=')
-            let tmpName:string
-            let tmpVal:string
-            if (tmpIdx > 0) {
-              tmpName = tmp.substring(0, tmpIdx)
-              tmpVal = tmp.substring(tmpIdx + 1)
-            } else {
-              tmpName = tmp
-              tmpVal = ''
-            }
-            // 先頭を小文字にする
-            tmpName = `${tmpName.substring(0, 1).toLocaleLowerCase()}${tmpName.substring(1)}`
-            if (tmpName === 'expires') {
-              options['expires'] = new Date(tmpVal)
-            } else if (tmpName === 'maxAge' || tmpName === 'max-Age') {
-              options['maxAge'] = Number(tmpVal)
-            } else if (tmpVal === '') {
-              options[tmpName] = true
-            } else {
-              options[tmpName] = tmpVal
+          // 複数のCookie(SIDとTDIDなど)が返る場合があるため、1件ずつ設定する。
+          for (const cookie of response.headers.getSetCookie()) {
+            const options = parseSetCookie(cookie)
+            if (options) {
+              this.cookieStore.set(options)
             }
           }
-          //console.log(`[vtecxnext setCookie] options=${JSON.stringify(options)}`)
-          this.cookieStore.set(options)
         }
       }
     } catch (e) {
@@ -5809,6 +5779,43 @@ const getLinkHref = (links: any, rel: string): string | undefined => {
  */
 const createOAuthStateCookie = (value: string, secure: boolean, maxAge: number): string => {
   return `${COOKIE_OAUTH_STATE}=${encodeURIComponent(value)}; Path=/; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`
+}
+
+/**
+ * Set-Cookieヘッダ1件を、Next.jsのcookies().set()に渡すオプションに変換する。
+ * @param setCookieVal Set-Cookieヘッダの値 (Cookie1件分)
+ * @returns cookies().set()のオプション。Cookie名がない場合undefined。
+ */
+const parseSetCookie = (setCookieVal: string): {[name:string]: any} | undefined => {
+  const parts = setCookieVal.split(';')
+  const idx = parts[0].indexOf('=')
+  const name = parts[0].substring(0, idx).trim()
+  if (idx <= 0 || !name) {
+    return undefined
+  }
+  const options: {[name:string]: any} = { name, value: parts[0].substring(idx + 1).trim() }
+  for (const part of parts.slice(1)) {
+    const attr = part.trim()
+    const attrIdx = attr.indexOf('=')
+    const attrName = (attrIdx > 0 ? attr.substring(0, attrIdx) : attr).toLowerCase()
+    const attrVal = attrIdx > 0 ? attr.substring(attrIdx + 1) : ''
+    if (attrName === 'expires') {
+      options.expires = new Date(attrVal)
+    } else if (attrName === 'max-age') {
+      options.maxAge = Number(attrVal)
+    } else if (attrName === 'path') {
+      options.path = attrVal
+    } else if (attrName === 'domain') {
+      options.domain = attrVal
+    } else if (attrName === 'samesite') {
+      options.sameSite = attrVal.toLowerCase()
+    } else if (attrName === 'httponly') {
+      options.httpOnly = true
+    } else if (attrName === 'secure') {
+      options.secure = true
+    }
+  }
+  return options
 }
 
 const splitSetCookieHeader = (setCookieVal: string): string[] => {
